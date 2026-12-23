@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>DASH 3D Live Sensor Viewer</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #11161d; color: #e6edf3; font-family: system-ui, sans-serif; }
+    #hud {
+      position: absolute; top: 16px; left: 16px; background: rgba(22, 27, 34, 0.9);
+      padding: 16px; border-radius: 10px; border: 1px solid #30363d; width: 260px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.4);
+    }
+    button {
+      width: 100%; padding: 10px; background: #238636; color: #fff; border: none;
+      border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 14px; margin-bottom: 12px;
+    }
+    button:hover { background: #2ea043; }
+    .row { display: flex; justify-content: space-between; margin: 6px 0; font-size: 13px; }
+    .val { font-family: monospace; font-size: 14px; color: #58a6ff; font-weight: bold; }
+    .label-row { border-top: 1px solid #30363d; margin-top: 10px; padding-top: 8px; font-size: 11px; color: #8b949e; }
+    #status { font-size: 12px; color: #f85149; margin-bottom: 10px; text-align: center; }
+    #status.ok { color: #3fb950; }
+  </style>
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+</head>
+<body>
+  <div id="hud">
+    <button id="connectBtn">Connect ESP32 (USB)</button>
+    <div id="status">Disconnected - Use Chrome or Edge</div>
+    <div class="row"><span>Pitch (estPitch):</span><span class="val" id="vPitch">0.0°</span></div>
+    <div class="row"><span>Roll (estRoll):</span><span class="val" id="vRoll">0.0°</span></div>
+    <div class="row"><span>Yaw (estYaw):</span><span class="val" id="vYaw">0.0°</span></div>
+    <div class="row"><span>Gyro X (Roll):</span><span class="val" id="vGx">0.0 °/s</span></div>
+    <div class="row"><span>Gyro Y (Pitch):</span><span class="val" id="vGy">0.0 °/s</span></div>
+    <div class="row"><span>Gyro Z (Yaw):</span><span class="val" id="vGz">0.0 °/s</span></div>
+    <div class="label-row">
+      Green arm = Front (M1 FR, M3 FL)<br>
+      Red tower = Rear (GPS / M2 RL, M4 RR)
+    </div>
+  </div>
+
+  <script>
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 3.2, 5.2);
+    camera.lookAt(0, 0, 0);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+    dirLight.position.set(4, 8, 5);
+    scene.add(dirLight);
+    scene.add(new THREE.GridHelper(10, 10, 0x30363d, 0x21262d));
+
+    const drone = new THREE.Group();
+    scene.add(drone);
+
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(1.1, 0.18, 1.1),
+      new THREE.MeshStandardMaterial({ color: 0xe6edf3 })
+    );
+    drone.add(body);
+
+    const gpsPole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.06, 0.06, 0.55, 16),
+      new THREE.MeshStandardMaterial({ color: 0xf85149 })
+    );
+    gpsPole.position.set(0, 0.35, 0.45);
+    drone.add(gpsPole);
+
+    const gpsPuck = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.28, 0.28, 0.1, 20),
+      new THREE.MeshStandardMaterial({ color: 0xd29922 })
+    );
+    gpsPuck.position.set(0, 0.65, 0.45);
+    drone.add(gpsPuck);
+
+    const armPositions = [
+      { x:  1.1, z: -1.1, front: true  },
+      { x: -1.1, z:  1.1, front: false },
+      { x: -1.1, z: -1.1, front: true  },
+      { x:  1.1, z:  1.1, front: false }
+    ];
+
+    armPositions.forEach(p => {
+      const arm = new THREE.Mesh(
+        new THREE.BoxGeometry(0.18, 0.1, 1.6),
+        new THREE.MeshStandardMaterial({ color: p.front ? 0x3fb950 : 0x8b949e })
+      );
+      arm.position.set(p.x / 2, 0, p.z / 2);
+      arm.rotation.y = Math.atan2(p.x, p.z);
+      drone.add(arm);
+
+      const motor = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.2, 0.2, 0.22, 16),
+        new THREE.MeshStandardMaterial({ color: 0x30363d })
+      );
+      motor.position.set(p.x, 0.12, p.z);
+      drone.add(motor);
+
+      const prop = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.65, 0.65, 0.03, 24),
+        new THREE.MeshStandardMaterial({ color: p.front ? 0x58a6ff : 0xf0883e, transparent: true, opacity: 0.45 })
+      );
+      prop.position.set(p.x, 0.25, p.z);
+      drone.add(prop);
+    });
+
+    let roll = 0, pitch = 0, yaw = 0;
+    let gx = 0, gy = 0, gz = 0;
+    let lastHud = 0;
+
+    function animate(now) {
+      requestAnimationFrame(animate);
+      drone.rotation.order = 'YXZ';
+      drone.rotation.x = THREE.MathUtils.degToRad(pitch);
+      drone.rotation.z = THREE.MathUtils.degToRad(-roll);
+      drone.rotation.y = THREE.MathUtils.degToRad(-yaw);
+      renderer.render(scene, camera);
+
+      if (!lastHud || now - lastHud > 60) {
+        lastHud = now;
+        document.getElementById('vPitch').textContent = pitch.toFixed(1) + '°';
+        document.getElementById('vRoll').textContent  = roll.toFixed(1) + '°';
+        document.getElementById('vYaw').textContent   = yaw.toFixed(1) + '°';
+        document.getElementById('vGx').textContent    = gx.toFixed(1) + ' °/s';
+        document.getElementById('vGy').textContent    = gy.toFixed(1) + ' °/s';
+        document.getElementById('vGz').textContent    = gz.toFixed(1) + ' °/s';
+      }
+    }
+    requestAnimationFrame(animate);
+
+    document.getElementById('connectBtn').addEventListener('click', async () => {
+      try {
+        const port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+        const statusEl = document.getElementById('status');
+        statusEl.textContent = 'Connected (115200 baud)';
+        statusEl.className = 'ok';
+
+        const decoder = new TextDecoderStream();
+        port.readable.pipeTo(decoder.writable);
+        const reader = decoder.readable.getReader();
+        let buffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
+
+          if (lines.length > 0) {
+            const latest = lines[lines.length - 1].trim();
+            const parts = latest.split(',');
+            if (parts.length >= 6) {
+              pitch = parseFloat(parts[0]) || 0;
+              roll  = parseFloat(parts[1]) || 0;
+              yaw   = parseFloat(parts[2]) || 0;
+              gx    = parseFloat(parts[3]) || 0;
+              gy    = parseFloat(parts[4]) || 0;
+              gz    = parseFloat(parts[5]) || 0;
+            }
+          }
+        }
+      } catch (err) {
+        document.getElementById('status').textContent = 'Error: ' + err.message;
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
